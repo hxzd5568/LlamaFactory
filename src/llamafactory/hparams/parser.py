@@ -54,6 +54,55 @@ _EVAL_ARGS = [ModelArguments, DataArguments, EvaluationArguments, FinetuningArgu
 _EVAL_CLS = Tuple[ModelArguments, DataArguments, EvaluationArguments, FinetuningArguments]
 
 
+def _inject_checkpoint_engine_config(training_args: "TrainingArguments") -> None:
+    r"""Inject the DataStates-style checkpoint engine config into the DeepSpeed config file.
+
+    Mirrors the `--checkpoint_engine compcheck` CLI option of the DeepSpeed benchmark:
+    `compcheck` maps to the `casync_ckpt` key and `datastates` maps to the `datastates_ckpt` key,
+    so that `create_checkpoint_engine()` in DeepSpeed selects the CasyncEngine/DataStates engine.
+    """
+    ds_path = training_args.deepspeed
+    if not isinstance(ds_path, str) or not os.path.isfile(ds_path):
+        logger.warning_rank0(f"DeepSpeed config file not found: {ds_path}, skip checkpoint engine injection.")
+        return
+
+    with open(ds_path, "r", encoding="utf-8") as f:
+        ds_config = json.load(f)
+
+    engine_key = "casync_ckpt" if training_args.checkpoint_engine == "compcheck" else "datastates_ckpt"
+    ds_config[engine_key] = {
+        "host_cache_size": training_args.host_cache_size,
+        "error_bound": training_args.error_bound,
+        "overlap_reserve_mb": training_args.overlap_reserve_mb,
+        "stage_requirement_mb": training_args.stage_requirement_mb,
+    }
+    if training_args.async_load:
+        ds_config["async_load"] = True
+    if training_args.hot_weights:
+        ds_config["hot_weights"] = True
+
+    os.makedirs(training_args.output_dir, exist_ok=True)
+    merged_path = os.path.join(training_args.output_dir, f"ds_config_{training_args.checkpoint_engine}.json")
+    with open(merged_path, "w", encoding="utf-8") as f:
+        json.dump(ds_config, f, indent=2, ensure_ascii=False)
+
+    training_args.deepspeed = merged_path
+
+    # `TrainingArguments.__post_init__` has already built `hf_deepspeed_config` and `deepspeed_plugin`
+    # from the ORIGINAL (un-injected) DeepSpeed config. Rebuild both so the injected `casync_ckpt` /
+    # `datastates_ckpt` keys actually reach `deepspeed.initialize` instead of silently falling back
+    # to the torch checkpoint engine.
+    from accelerate.utils import DeepSpeedPlugin
+    from transformers.integrations.deepspeed import HfTrainerDeepSpeedConfig
+
+    os.environ["ACCELERATE_USE_DEEPSPEED"] = "true"
+    training_args.hf_deepspeed_config = HfTrainerDeepSpeedConfig(merged_path)
+    training_args.hf_deepspeed_config.trainer_config_process(training_args)
+    training_args.deepspeed_plugin = DeepSpeedPlugin(hf_ds_config=training_args.hf_deepspeed_config)
+
+    logger.info_rank0(f"Checkpoint engine `{training_args.checkpoint_engine}` enabled, merged DeepSpeed config: {merged_path}.")
+
+
 def read_args(args: Optional[Union[Dict[str, Any], List[str]]] = None) -> Union[Dict[str, Any], List[str]]:
     r"""
     Gets arguments from the command line or a config file.
@@ -324,6 +373,8 @@ def get_train_args(args: Optional[Union[Dict[str, Any], List[str]]] = None) -> _
         logger.warning_rank0("Specify `ref_model` for computing rewards at evaluation.")
 
     # Post-process training arguments
+    if training_args.deepspeed is not None and training_args.checkpoint_engine in ("compcheck", "datastates"):
+        _inject_checkpoint_engine_config(training_args)
     if (
         training_args.parallel_mode == ParallelMode.DISTRIBUTED
         and training_args.ddp_find_unused_parameters is None

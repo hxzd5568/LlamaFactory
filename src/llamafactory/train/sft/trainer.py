@@ -29,7 +29,7 @@ from ...extras import logging
 from ...extras.constants import IGNORE_INDEX
 from ...extras.packages import is_transformers_version_greater_than
 from ..callbacks import SaveProcessorCallback
-from ..trainer_utils import create_custom_optimizer, create_custom_scheduler
+from ..trainer_utils import commit_checkpoint_engine, create_custom_optimizer, create_custom_scheduler
 
 
 if TYPE_CHECKING:
@@ -94,6 +94,11 @@ class CustomSeq2SeqTrainer(Seq2SeqTrainer):
             return torch.utils.data.SequentialSampler(self.train_dataset)
 
         return super()._get_train_sampler()
+
+    @override
+    def _save_checkpoint(self, model, trial):
+        super()._save_checkpoint(model, trial)
+        commit_checkpoint_engine(self)
 
     @override
     def prediction_step(

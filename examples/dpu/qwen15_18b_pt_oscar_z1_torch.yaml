@@ -1,0 +1,49 @@
+# Equivalent of the DeepSpeed two-stage benchmark (baseline, torch engine):
+#   deepspeed --include localhost:4,5,6,7 ./train_two_stage_bench.py \
+#     --zero_stage 1 --checkpoint_engine torch --async_load 0 \
+#     --measure_reps 3 --max_steps 2 --max_length 2048 \
+#     --batch_size 1 --gradient_accumulation_steps 16 \
+#     --model_name <Qwen1.5-1.8B snapshot> --checkpoint_dir ./results/ckpt_files/qwen2b_two_stage
+# The bench does plain LM loss (labels = all input_ids) on pre-tokenized oscar data,
+# so the equivalent LlamaFactory stage is pt (pretrain), not chat sft.
+
+### model
+model_name_or_path: /root/.cache/huggingface/hub/models--Qwen--Qwen1.5-1.8B/snapshots/7846de7ed421727b318d6605a0bfab659da2c067
+trust_remote_code: true
+
+### method
+stage: pt
+do_train: true
+finetuning_type: full
+deepspeed: examples/deepspeed/ds_z1_config.json
+checkpoint_engine: torch  # choices: [torch, compcheck, datastates]
+async_load: false
+
+### dataset
+dataset: oscar_1gb
+template: empty
+cutoff_len: 2048
+max_samples: 256
+packing: false
+preprocessing_num_workers: 16
+dataloader_num_workers: 4
+
+### output
+output_dir: saves/qwen15-18b/bench/z1/torch
+logging_steps: 1
+save_steps: 2
+save_total_limit: 3
+save_only_model: false
+overwrite_output_dir: true
+report_to: none
+
+### train
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 16
+learning_rate: 2.0e-5
+max_steps: 2
+lr_scheduler_type: cosine
+warmup_ratio: 0.1
+fp16: true
+ddp_timeout: 180000000
+resume_from_checkpoint: null
