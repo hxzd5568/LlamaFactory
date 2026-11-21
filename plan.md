@@ -156,3 +156,63 @@ save_only_model: false
    CasyncEngine.load 加 print 或看 datastates 引擎日志）；
 5. `async_load: true` 冒烟（可选）：权重 coalition_save、optim 文件带
    `optim_states_plain` 后缀，load 走 plain `load`。
+
+---
+
+## 7. wait(False)/wait(True) 重叠式持久化计划（2026-11-21 新增）
+
+### 目标语义
+
+save 的持久化与训练 fwd/bwd 重叠，而不是阻塞在 save 点：
+
+- `wait(False)`：save 入队后立即调用，排空异步传输/压缩流水（D2H、压缩 kernel、host staging），不 fsync —— 位置在 `_save_checkpoint` 末尾（save 完成后）
+- `wait(True)`：放在下一次 optimizer 更新发生前的那一刻（grad-accum 边界、engine.step() 之前），排空 io_uring + fsync + 写 latest —— 与下一次 step 的 fwd/bwd 重叠窗口内完成磁盘持久化
+
+时间线：
+
+```
+save_checkpoint 入队
+ └─ _save_checkpoint 末尾: wait(False)（t_drain）→ pending=True，不 persist
+下一步 fwd/bwd ⟂ host 层 io_uring 落盘（重叠窗口 t_overlap）
+ └─ ga 边界、optimizer 更新前: wait(True)/commit（t_persist）→ 再允许 engine.step()
+```
+
+### 为什么 hook 点选 training_step 而不是 optimizer.step()
+
+transformers+deepspeed 下 `Trainer.optimizer.step()` 是 no-op 包装
+（accelerate/utils/deepspeed.py:277 `DeepSpeedOptimizerWrapper.step`），真正的
+`engine.step()` 在 `training_step` 末尾的 `self.accelerator.backward(loss)` 内
+（ga 边界时 deepspeed 引擎自动 step）。因此"紧贴 step()"= training_step 中
+`accelerator.backward` 之前、且当前微批是 ga 边界的那一次。
+
+### 改动点（全部在 llamafactory 包内，不 patch deepspeed/transformers/accelerate）
+
+1. `trainer_utils.py`：把 `commit_checkpoint_engine` 拆成两个函数
+   - `begin_checkpoint_engine_commit(trainer)`：wait(False) + 计时 + `trainer._ckpt_engine_pending = True`
+   - `flush_checkpoint_engine_persist(trainer)`：`_commit_decoupled_checkpoint()`（内部 wait(True) + latest + barrier）+ 计时 + 清 pending
+   - 共用 `get_decoupled_ckpt_engine(trainer)` 探测（is_decoupled 判断，torch 引擎全 no-op）
+2. `CustomTrainer/CustomSeq2SeqTrainer._save_checkpoint`：`super()` 后调 begin（替代现在的整体 commit）；
+   入口处先 flush 上一个 pending（防同 ga 窗口内两次 save）
+3. `CustomTrainer/CustomSeq2SeqTrainer.training_step`：微批计数 +1；
+   若 `pending and micro_count % gradient_accumulation_steps == 0` → `accelerator.backward` 前 flush
+4. 安全网：`on_train_end` 内部回调兜底 flush（save 后训练立即结束、无下一步时）
+
+### 测量输出
+
+每个 checkpoint 一行：`stage-drain X.XXXs | overlap Y.YYYs | persist Z.ZZZs`
+（overlap = save 完成到 step 边界的时间窗，即持久化与 fwd/bwd 的重叠时长）。
+可与顺序版（save 点直接 wait(True)）A/B 对比。
+
+### 待确认的语义风险
+
+- datastates `wait(False)` 当前探针显示 0.000s，疑似在未注册 state manager 时
+  走 no-op（engine_state.py:1672 `if self.sm:`）。若确认 no-op，重叠窗口是假的，
+  需要先在引擎侧注册/暴露正确的 stage 等待，或改用 `wait(persist=False)` 对应的
+  正确入口。**该问题若触及 datastates/deepspeed 代码，先与用户确认再改。**
+
+### 验证计划
+
+1. compcheck 跑同配置，检查 `stage-drain/overlap/persist` 三段时间输出；
+2. 对比顺序版与重叠版：overlap 版 persist 应不再阻塞 save 点后的第一个 fwd/bwd；
+3. 产物与压缩比不变（13GB）；sanity diff=0；
+4. torch 引擎回归：全部 no-op，行为不变。
