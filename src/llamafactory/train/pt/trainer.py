@@ -21,7 +21,13 @@ from typing_extensions import override
 
 from ...extras.packages import is_transformers_version_greater_than
 from ..callbacks import SaveProcessorCallback
-from ..trainer_utils import commit_checkpoint_engine, create_custom_optimizer, create_custom_scheduler
+from ..trainer_utils import (
+    CheckpointEngineFlushCallback,
+    begin_checkpoint_engine_commit,
+    create_custom_optimizer,
+    create_custom_scheduler,
+    flush_checkpoint_engine_persist,
+)
 
 
 if TYPE_CHECKING:
@@ -43,6 +49,11 @@ class CustomTrainer(Trainer):
 
         super().__init__(**kwargs)
         self.finetuning_args = finetuning_args
+        self._ckpt_engine_pending = False
+        self._ckpt_engine_drain_time = 0.0
+        self._ckpt_engine_save_time = 0.0
+        self._micro_count = 0
+        self.add_callback(CheckpointEngineFlushCallback(self))
 
         if processor is not None:
             self.add_callback(SaveProcessorCallback(processor))
@@ -75,5 +86,18 @@ class CustomTrainer(Trainer):
 
     @override
     def _save_checkpoint(self, model, trial):
+        flush_checkpoint_engine_persist(self)  # flush a still-pending persist before the next save
         super()._save_checkpoint(model, trial)
-        commit_checkpoint_engine(self)
+        begin_checkpoint_engine_commit(self)
+
+    @override
+    def training_step(self, model, inputs, *args, **kwargs):
+        self._micro_count = getattr(self, "_micro_count", 0) + 1
+        if (
+            getattr(self, "_ckpt_engine_pending", False)
+            and self._micro_count % self.args.gradient_accumulation_steps == 0
+        ):
+            # tightly before the optimizer update (engine.step() runs inside backward)
+            flush_checkpoint_engine_persist(self)
+
+        return super().training_step(model, inputs, *args, **kwargs)
