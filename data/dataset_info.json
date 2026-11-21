@@ -652,6 +652,12 @@
       "prompt": "text"
     }
   },
+  "oscar_1gb": {
+    "file_name": "/home/work/data/datasets/oscar_download/oscar-1GB.jsonl",
+    "columns": {
+      "prompt": "text"
+    }
+  },
   "refinedweb": {
     "hf_hub_url": "tiiuae/falcon-refinedweb",
     "columns": {

@@ -65,6 +65,28 @@ if TYPE_CHECKING:
 logger = logging.get_logger(__name__)
 
 
+def commit_checkpoint_engine(trainer: "Trainer") -> None:
+    r"""Commit pending saves of a decoupled DeepSpeed checkpoint engine (e.g. CasyncEngine/DataStates).
+
+    Decoupled engines only enqueue the save; without an explicit commit/wait the checkpoint files
+    may be incomplete when training exits. Must be called by all ranks (the commit path includes barriers).
+    """
+    model_wrapped = getattr(trainer, "model_wrapped", None)
+    if model_wrapped is None:
+        return
+
+    ckpt_engine = getattr(model_wrapped, "checkpoint_engine", None)
+    if ckpt_engine is None or not ckpt_engine.is_decoupled():
+        return
+
+    commit = getattr(model_wrapped, "_commit_decoupled_checkpoint", None)
+    if commit is not None:
+        commit()
+    elif hasattr(ckpt_engine, "wait"):
+        ckpt_engine.wait(True)
+    logger.info_rank0("Decoupled DeepSpeed checkpoint engine committed.")
+
+
 class DummyOptimizer(torch.optim.Optimizer):
     r"""A dummy optimizer used for the GaLore or APOLLO algorithm."""
 

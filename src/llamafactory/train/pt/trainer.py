@@ -21,7 +21,7 @@ from typing_extensions import override
 
 from ..callbacks import SaveProcessorCallback
 from ..fp8_utils import configure_fp8_environment, patch_accelerator_for_fp8, verify_fp8_status
-from ..trainer_utils import create_custom_optimizer, create_custom_scheduler
+from ..trainer_utils import commit_checkpoint_engine, create_custom_optimizer, create_custom_scheduler
 
 
 if TYPE_CHECKING:
@@ -87,6 +87,11 @@ class CustomTrainer(Trainer):
             return torch.utils.data.SequentialSampler(self.train_dataset)
 
         return super()._get_train_sampler(*args, **kwargs)
+
+    @override
+    def _save_checkpoint(self, model, trial, metrics=None):
+        super()._save_checkpoint(model, trial)
+        commit_checkpoint_engine(self)
 
     @override
     def compute_loss(self, model, inputs, *args, **kwargs):

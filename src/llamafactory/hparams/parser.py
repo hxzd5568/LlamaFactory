@@ -115,6 +115,42 @@ _TRAIN_MBRIDGE_CLS = tuple[
 ]
 
 
+def _inject_checkpoint_engine_config(training_args: "TrainingArguments") -> None:
+    r"""Inject the DataStates-style checkpoint engine config into the DeepSpeed config file.
+
+    Mirrors the `--checkpoint_engine compcheck` CLI option of the DeepSpeed benchmark:
+    `compcheck` maps to the `casync_ckpt` key and `datastates` maps to the `datastates_ckpt` key,
+    so that `create_checkpoint_engine()` in DeepSpeed selects the CasyncEngine/DataStates engine.
+    """
+    ds_path = training_args.deepspeed
+    if not isinstance(ds_path, str) or not os.path.isfile(ds_path):
+        logger.warning_rank0(f"DeepSpeed config file not found: {ds_path}, skip checkpoint engine injection.")
+        return
+
+    with open(ds_path, "r", encoding="utf-8") as f:
+        ds_config = json.load(f)
+
+    engine_key = "casync_ckpt" if training_args.checkpoint_engine == "compcheck" else "datastates_ckpt"
+    ds_config[engine_key] = {
+        "host_cache_size": training_args.host_cache_size,
+        "error_bound": training_args.error_bound,
+        "overlap_reserve_mb": training_args.overlap_reserve_mb,
+        "stage_requirement_mb": training_args.stage_requirement_mb,
+    }
+    if training_args.async_load:
+        ds_config["async_load"] = True
+    if training_args.hot_weights:
+        ds_config["hot_weights"] = True
+
+    os.makedirs(training_args.output_dir, exist_ok=True)
+    merged_path = os.path.join(training_args.output_dir, f"ds_config_{training_args.checkpoint_engine}.json")
+    with open(merged_path, "w", encoding="utf-8") as f:
+        json.dump(ds_config, f, indent=2, ensure_ascii=False)
+
+    training_args.deepspeed = merged_path
+    logger.info_rank0(f"Checkpoint engine `{training_args.checkpoint_engine}` enabled, merged DeepSpeed config: {merged_path}.")
+
+
 def read_args(args: dict[str, Any] | list[str] | None = None) -> dict[str, Any] | list[str]:
     r"""Get arguments from the command line or a config file."""
     if args is not None:
@@ -612,6 +648,9 @@ def get_train_args(args: dict[str, Any] | list[str] | None = None) -> _TRAIN_CLS
     training_args.generation_max_length = training_args.generation_max_length or data_args.cutoff_len
     training_args.generation_num_beams = data_args.eval_num_beams or training_args.generation_num_beams
     training_args.remove_unused_columns = False  # important for multimodal dataset
+
+    if training_args.deepspeed is not None and training_args.checkpoint_engine in ("compcheck", "datastates"):
+        _inject_checkpoint_engine_config(training_args)
 
     if finetuning_args.finetuning_type == "lora":
         # https://github.com/huggingface/transformers/blob/v4.50.0/src/transformers/trainer.py#L782

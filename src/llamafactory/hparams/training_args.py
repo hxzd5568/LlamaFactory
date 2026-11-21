@@ -140,7 +140,41 @@ class Fp8Arguments:
 
 
 @dataclass
-class TrainingArguments(ProfilerArguments, Fp8Arguments, RayArguments, BaseTrainingArguments):
+class CheckpointEngineArguments:
+    r"""Arguments pertaining to the DataStates-style checkpoint engines (compcheck/datastates)."""
+
+    checkpoint_engine: Optional[str] = field(
+        default=None,
+        metadata={"help": "Checkpoint engine to use: compcheck (casync) or datastates. Default is None."},
+    )
+    async_load: bool = field(
+        default=False,
+        metadata={"help": "Whether to enable the two-stage asynchronous load layout in the checkpoint engine."},
+    )
+    hot_weights: bool = field(
+        default=False,
+        metadata={"help": "Whether to keep an in-memory hot backup of the weights after save."},
+    )
+    host_cache_size: int = field(
+        default=10,
+        metadata={"help": "Host cache size (GB) for the checkpoint engine."},
+    )
+    error_bound: float = field(
+        default=0.001,
+        metadata={"help": "Error bound of the lossy compression used by the checkpoint engine."},
+    )
+    overlap_reserve_mb: int = field(
+        default=10000,
+        metadata={"help": "GPU MB reserved for the fwd/bwd overlap window during async load."},
+    )
+    stage_requirement_mb: int = field(
+        default=2850,
+        metadata={"help": "MB of decompressed optimizer-state tensors staged back to pinned host memory."},
+    )
+
+
+@dataclass
+class TrainingArguments(CheckpointEngineArguments, ProfilerArguments, Fp8Arguments, RayArguments, BaseTrainingArguments):
     r"""Arguments pertaining to the trainer."""
 
     overwrite_output_dir: bool = field(
