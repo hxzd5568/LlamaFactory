@@ -19,12 +19,13 @@
 
 import json
 import os
+import time
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Optional, Union
 
 import torch
 import torch.nn.functional as F
-from transformers import Trainer
+from transformers import Trainer, TrainerCallback
 from transformers.integrations import is_deepspeed_zero3_enabled
 from transformers.modeling_utils import is_fsdp_enabled
 from transformers.optimization import get_scheduler
@@ -65,26 +66,109 @@ if TYPE_CHECKING:
 logger = logging.get_logger(__name__)
 
 
-def commit_checkpoint_engine(trainer: "Trainer") -> None:
-    r"""Commit pending saves of a decoupled DeepSpeed checkpoint engine (e.g. CasyncEngine/DataStates).
-
-    Decoupled engines only enqueue the save; without an explicit commit/wait the checkpoint files
-    may be incomplete when training exits. Must be called by all ranks (the commit path includes barriers).
-    """
+def _get_decoupled_ckpt_engine(trainer: "Trainer"):
+    r"""Return the decoupled DeepSpeed checkpoint engine if active, otherwise None."""
     model_wrapped = getattr(trainer, "model_wrapped", None)
     if model_wrapped is None:
-        return
+        return None
 
     ckpt_engine = getattr(model_wrapped, "checkpoint_engine", None)
     if ckpt_engine is None or not ckpt_engine.is_decoupled():
+        return None
+
+    return ckpt_engine
+
+
+def begin_checkpoint_engine_commit(trainer: "Trainer") -> None:
+    r"""Stage 1 of the overlapping commit: called right after the save is enqueued.
+
+    `wait(False)` drains the async transfer/compression pipeline (GPU tier: D2H, compress kernels,
+    host staging) without fsync, so disk persistence can overlap with the following fwd/bwd steps.
+    The actual persist (`wait(True)` + latest file) is deferred to the next optimizer update via
+    `flush_checkpoint_engine_persist`. Must be called by all ranks.
+    """
+    ckpt_engine = _get_decoupled_ckpt_engine(trainer)
+    if ckpt_engine is None:
         return
 
+    t0 = time.monotonic()
+    if hasattr(ckpt_engine, "wait"):
+        ckpt_engine.wait(False)  # drain async pipeline, no fsync
+    trainer._ckpt_engine_drain_time = time.monotonic() - t0
+    trainer._ckpt_engine_save_time = time.monotonic()
+    trainer._ckpt_engine_pending = True
+
+
+def flush_checkpoint_engine_persist(trainer: "Trainer") -> None:
+    r"""Stage 2 of the overlapping commit: called tightly before the next optimizer update.
+
+    `_commit_decoupled_checkpoint` performs `wait(True)` (io_uring completion + fsync), writes the
+    `latest` file and runs a barrier. By deferring it from the save point to the gradient
+    accumulation boundary right before `engine.step()`, disk persistence overlaps with the
+    fwd/bwd of the steps in between. Must be called by all ranks (contains a barrier).
+    """
+    if not getattr(trainer, "_ckpt_engine_pending", False):
+        return
+
+    ckpt_engine = _get_decoupled_ckpt_engine(trainer)
+    if ckpt_engine is None:
+        trainer._ckpt_engine_pending = False
+        return
+
+    t0 = time.monotonic()
+    model_wrapped = getattr(trainer, "model_wrapped", None)
+    commit = getattr(model_wrapped, "_commit_decoupled_checkpoint", None)
+    if commit is not None:
+        commit()  # wait(True) + latest file + barrier
+    elif hasattr(ckpt_engine, "wait"):
+        ckpt_engine.wait(True)
+
+    persist_time = time.monotonic() - t0
+    overlap_time = time.monotonic() - trainer._ckpt_engine_save_time
+    drain_time = getattr(trainer, "_ckpt_engine_drain_time", 0.0)
+    trainer._ckpt_engine_pending = False
+    logger.info_rank0(
+        f"Decoupled checkpoint engine committed: stage-drain {drain_time:.3f}s, "
+        f"overlap {overlap_time:.3f}s, persist {persist_time:.3f}s."
+    )
+
+
+def commit_checkpoint_engine(trainer: "Trainer") -> None:
+    r"""Synchronous commit of a decoupled checkpoint engine (no training overlap).
+
+    Runs `wait(False)` and `wait(True)` back to back at the save point. Used as a fallback for
+    finalization paths that are not followed by a training step (e.g. `on_train_end`).
+    """
+    ckpt_engine = _get_decoupled_ckpt_engine(trainer)
+    if ckpt_engine is None:
+        return
+
+    t0 = time.monotonic()
+    if hasattr(ckpt_engine, "wait"):
+        ckpt_engine.wait(False)
+    t1 = time.monotonic()
+
+    model_wrapped = getattr(trainer, "model_wrapped", None)
     commit = getattr(model_wrapped, "_commit_decoupled_checkpoint", None)
     if commit is not None:
         commit()
     elif hasattr(ckpt_engine, "wait"):
         ckpt_engine.wait(True)
-    logger.info_rank0("Decoupled DeepSpeed checkpoint engine committed.")
+
+    t2 = time.monotonic()
+    logger.info_rank0(f"Decoupled checkpoint engine committed: stage-drain {t1 - t0:.3f}s, persist {t2 - t1:.3f}s.")
+
+
+class CheckpointEngineFlushCallback(TrainerCallback):
+    r"""Flush a pending checkpoint-engine persist at the end of training."""
+
+    def __init__(self, trainer: "Trainer") -> None:
+        self.trainer = trainer
+
+    @override
+    def on_train_end(self, args, state, control, **kwargs):
+        flush_checkpoint_engine_persist(self.trainer)
+        return control
 
 
 class DummyOptimizer(torch.optim.Optimizer):

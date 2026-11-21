@@ -876,6 +876,15 @@ Extra guarantees:
 - **Resume auto-detect**: `hparams/parser.py:639-655` — if `resume_from_checkpoint` is null and `output_dir` exists and `overwrite_output_dir: false`, the last `checkpoint-xxx` is found and used; each checkpoint then loads via `deepspeed_load_checkpoint` (engine.load_checkpoint with optimizer+scheduler states).
 - **Write gating**: actual disk writes are gated by `TrainingArguments.should_save` (training_args.py:2450, main process only), while the DeepSpeed engine path (`save_checkpoint`) must be called by all ranks.
 
+### Call Chain: Checkpoint Engine (compcheck/datastates) Integration — Issues & Findings
+
+Problems encountered and solved while wiring the DataStates-style checkpoint engine into LlamaFactory:
+
+1. **transformers caches the DeepSpeed config at parse time.** `TrainingArguments.__post_init__` builds `hf_deepspeed_config` and `deepspeed_plugin` from `deepspeed:` **before** the LlamaFactory post-processing injects `casync_ckpt` — deepspeed silently fell back to `TorchCheckpointEngine` (verified: engine files were raw torch-sized). Fix: after writing the merged JSON, rebuild both objects (`HfTrainerDeepSpeedConfig(merged_path)` + `DeepSpeedPlugin(hf_ds_config=...)`) and reassign them on `training_args`.
+2. **`wait(False)`/`wait(True)` timings can legitimately read 0.000s.** In the datastates C++ engine, `coalition_save` already drains the GPU tier in chunks (`wait_batch` when the arena fills), and the host-tier io_uring writes run on background threads during the save itself. By the time `save_checkpoint` returns (plus its trailing barrier), both tiers are usually drained, so the probes measure the *remaining* backlog, which is often zero. The overlap design is still correct: `wait(False)` drains the GPU tier at the save point, persistence runs concurrently with the following fwd/bwd (measured `overlap` window, e.g. 3.494s for 16 micro-batches), and `wait(True)`/commit fires tightly before the next optimizer update.
+3. **Datastates engine aborts with SIGABRT at process exit** (`pure virtual method called`, exitcode -6). Known pre-existing issue in the datastates engine (also seen in the cmpckp benchmark). All checkpoint files are written before the abort; results are unaffected.
+4. **Environment pitfalls when pairing LlamaFactory 0.9.2 with a modern stack** (recorded for reference): pyarrow>=26 requires numpy>=2 while LlamaFactory 0.9.2 pins numpy<2 → pin `pyarrow==17.0.0`; torch 2.7.0 resolves `libcudnn.so.9`/NCCL symbols from the cu13 nvidia packages, keep `nvidia-cudnn-cu13`/`nvidia-nccl-cu13` installed even though the torch wheel is cu126.
+
 ### Fine-Tuning with LLaMA Board GUI (powered by [Gradio](https://github.com/gradio-app/gradio))
 
 ```bash
