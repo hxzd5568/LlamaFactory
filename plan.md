@@ -216,3 +216,68 @@ transformers+deepspeed 下 `Trainer.optimizer.step()` 是 no-op 包装
 2. 对比顺序版与重叠版：overlap 版 persist 应不再阻塞 save 点后的第一个 fwd/bwd；
 3. 产物与压缩比不变（13GB）；sanity diff=0；
 4. torch 引擎回归：全部 no-op，行为不变。
+
+---
+
+## 8. compcheck 生效测试：环境、方法与实测结果（2026-12-04 汇总）
+
+### 8.1 测试环境（llama_dev，从 xia-dev clone，仅此环境被改动）
+
+| 组件 | 版本 |
+|------|------|
+| python / cuda driver | 3.11.9 / 610.43，8×RTX 4090 |
+| torch | 2.7.0+cu126（xia-dev 保持 2.15.0 不动） |
+| transformers / accelerate | 4.49.0 / 1.2.1（llamafactory 0.9.2 的官方兼容区间） |
+| llamafactory | 0.9.2（PyPI wheel 安装 + 本仓库 5 个文件的补丁） |
+| deepspeed | 0.18.2 patched（casync/datastates 引擎，未改动） |
+| datastates / cuSZp | 本机 .so（仅依赖 libcudart，与 torch 版本无关） |
+| numpy / pyarrow | **2.3.5** / 17.0.0（见 8.4-3 的 numpy 坑） |
+| peft / trl / datasets / tokenizers | 0.12.0 / 0.9.6 / 3.2.0 / 0.21.0 |
+
+### 8.2 测试负载（等价于 cmpckp two_stage bench）
+
+Qwen1.5-1.8B，ZeRO-1，4 卡（GPU 4-7），oscar 1GB 文本，cutoff 2048，
+batch 1 × grad_accum 16，max_steps 2（overlap 版 save_steps=1），lr 2e-5，fp16。
+启动：`train_1p8b.sh [key=value ...]`（参数覆盖式 YAML 生成 + nohup 后台）。
+
+### 8.3 实测结果（A/B 对照）
+
+| 指标 | torch 引擎 | compcheck 引擎 |
+|------|-----------|----------------|
+| checkpoint 体积（checkpoint-2） | 28 GB | **13 GB（2.2×）** |
+| `mp_rank_00_model_states.pt` | 3.67 GB | **1.38 GB（2.66×）** |
+| `zero_pp_rank_N_optim_states.pt` | ~5.51 GB/卡 | ~2.05 GB/卡（~2.7×） |
+| 训练 loss（同种子/数据） | 2.8087 | 2.8087（逐位一致） |
+| 保存产物 | torch.save 原生 | coalition_save（压缩，error_bound=0.001） |
+| 训练耗时 | 25.4 s | 34.8 s（含压缩开销，未做优化） |
+
+- **save 路径验证**：`checkpoint_engine.save → coalition_save` 生效，文件为 datastates 压缩布局（含 header/pickle 元数据），且 `stage3_gather_16bit_weights_on_model_save` 的 HF `model.safetensors` 副本同目录存在。
+- **重叠式持久化**（wait(False)@save / wait(True)@下一个 optimizer 更新前）：
+  实测 `stage-drain 0.000s, overlap 3.05~5.6s, persist 2.1~3.0s`——persist 排空（io_uring+fsync）完全落在下一步 fwd/bwd 的重叠窗口内，save 不阻塞训练。
+  - `stage-drain=0.000s` 语义：datastates 的 coalition_save 内部在 arena 满时 `wait_batch` 分块排空 GPU tier，save 结束时 GPU tier 已基本排空，探针只测残留积压。
+- **load/resume 路径验证**：`resume_from_checkpoint=checkpoint-2` →
+  `deepspeed_load_checkpoint → engine.load_checkpoint → CasyncEngine.load → split_load`；
+  日志确认 `Continuing training from global step 2`，续训 loss 2.81/2.90 与断点前连续（随机初始化会 ~9-11），lr 余弦调度正确续上，续训后 checkpoint-3/4 仍 13 GB。
+
+### 8.4 过程中发现并修复的问题（详见 README Call Chain 章节）
+
+1. **transformers parse 期缓存 ds 配置**：`TrainingArguments.__post_init__` 已按原始 JSON 构建
+   `hf_deepspeed_config`/`deepspeed_plugin`，注入的 `casync_ckpt` 到不了 deepspeed → 静默回退
+   torch 引擎。修复：llamafactory parser 注入后重建这两个对象。
+2. **`latest` 文件缺失导致 resume 直接失败**：CasyncEngine 未覆盖 `get_commit_info()`（基类返回
+   None），deepspeed 的 `_commit_decoupled_checkpoint` 静默 no-op。修复：llamafactory 侧自行实现
+   commit 语义（`wait(True)` + rank0 写 `latest` + barrier），并顺带修正 persist 探针（0.000s → 真实 2-3s）。
+3. **split_load 报 `slice indices must be integers`**：datastates 用 `numpy.uint64(0)` 累计 coalition
+   偏移，numpy<2 的 `uint64+int→float64` 提升把偏移写成 float。修复：运行环境 numpy 升到 2.3.5
+   （pyarrow 17 / numba 0.68 兼容；llamafactory 0.9.2 的 numpy<2 只是声明约束，实测无影响）。
+   numpy<2 下保存的 checkpoint 需重新生成。
+4. **退出 SIGABRT**（`pure virtual method called`，exit -6）：datastates 既有退出崩溃，产物在
+   崩溃前已写完，不影响训练与 checkpoint，保留观察。
+
+### 8.5 尚未做 / 下一步
+
+- `async_load=true`（两阶段加载 + optim 文件 plain 布局 `*_optim_states_plain.pt`）冒烟；
+- `datastates` 引擎（`checkpoint_engine: datastates`）同负载对照；
+- 更大模型 / ZeRO-2/3 的压缩比与持久化重叠收益；
+- 续训权重一致性 sanity（all_gather diff=0）——当前以 loss 连续性间接验证；
+- 与 cmpckp bench 同配置的 save/load 计时直接对比（本套测试重在功能链路，未做精细计时）。
