@@ -1191,6 +1191,52 @@ If this work is helpful, please kindly cite as:
 }
 ```
 
+## dpu_test
+
+DeepSpeed 原生（不经 llamafactory）的三引擎 checkpoint save/load 端到端对比：**torch / datastates / compcheck 在同一训练进程内热切换**，7B 模型、ZeRO 下 60% optimizer 卸载、8 卡。
+
+脚本：`cmpckp/ddp1/train_qwen_7b_engines_e2e.py`（仿 `train_qwen_7b_switch.py`，但只记端到端时间，不做分阶段计时）。
+
+### 引擎配置矩阵
+
+| 引擎 | hot | async_load | extract (lsb16) |
+|------|-----|-----------|-----------------|
+| torch | 0 | —（引擎无此能力） | — |
+| datastates | 0 | 0 | 0 |
+| compcheck | 0 | 1 | 1 |
+
+### 测试方法
+
+- 每个引擎阶段训练 40 iterations；**每 10 iteration 保存一次**（save = `save_checkpoint` + `wait(True)` + barrier 的端到端持久化时间）
+- 第 40 iteration 后**统一冷加载 3 次取平均**（drop page cache + 清空 optimizer 状态 + `load_checkpoint` 墙钟）
+- 三引擎在**同一进程**内按 `ckpt_engine_switch.py` 热切换（compcheck 与 datastates 必须相邻：datastates C++ core 是进程级单例）
+- 结果：`<checkpoint_dir>/engine_e2e_bench.csv`（engine, event, idx, s）+ 终端汇总表
+
+### 启动命令（Qwen2.5-7B, ZeRO-2, offload 60%, 8×4090）
+
+```bash
+cd /home/work/cmpckp/ddp1
+
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+/home/work/llama_dev/bin/deepspeed --num_gpus=8 ./train_qwen_7b_engines_e2e.py \
+  --model_name /root/.cache/huggingface/hub/models--Qwen--Qwen2.5-7B/snapshots/d149729398750b98c0af14eb82c78cfe92750796 \
+  --dataset oscar --num_samples 30000 --max_length 2048 \
+  --batch_size 1 --gradient_accumulation_steps 32 --zero_stage 2 \
+  --offload_ratio 0.6 \
+  --engines torch,datastates,compcheck \
+  --async_flags 0,0,1 --extract_flags 0,0,1 --hot 0 \
+  --save_every 10 --phase_steps 40 --load_reps 3 \
+  --checkpoint_dir ./results/ckpt_files/qwen7b_engine_e2e --restore_mode 0
+```
+
+### 切换模型 / 负载
+
+- 换模型：改 `--model_name`（本地路径或 HF repo id；`--dataset` 保持 `oscar`/`redpajama` 二选一）
+- 换卸载比例：`--offload_ratio 1.0`（全卸载）、`0.0`（不卸载）
+- 换步数/保存频率：`--phase_steps`、`--save_every`、`--load_reps`
+- 引擎顺序与 flags 对齐规则：`--engines a,b,c` 与 `--async_flags x,y,z`、`--extract_flags x,y,z` 一一对应（长度可为 1，自动广播）；compcheck/datastates 必须相邻
+
 ## Acknowledgement
 
 This repo benefits from [PEFT](https://github.com/huggingface/peft), [TRL](https://github.com/huggingface/trl), [QLoRA](https://github.com/artidoro/qlora) and [FastChat](https://github.com/lm-sys/FastChat). Thanks for their wonderful works.
