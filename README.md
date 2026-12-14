@@ -1205,14 +1205,42 @@ DeepSpeed 原生（不经 llamafactory）的三引擎 checkpoint save/load 端�
 | datastates | 0 | 0 | 0 |
 | compcheck | 0 | 1 | 1 |
 
-### 测试方法
+### 测试方法（快版）
 
-- 每个引擎阶段训练 40 iterations；**每 10 iteration 保存一次**（save = `save_checkpoint` + `wait(True)` + barrier 的端到端持久化时间）
-- 第 40 iteration 后**统一冷加载 3 次取平均**（drop page cache + 清空 optimizer 状态 + `load_checkpoint` 墙钟）
+- 每个引擎只训练 `phase_steps=2` 步（让 optimizer 状态就位），然后**同一 checkpoint 连续 save 4 次取平均**（save = `save_checkpoint` + `wait(True)` + barrier 的端到端持久化时间，内容相同、计时有效），随后**冷加载 3 次取平均**（drop page cache + 清空 optimizer 状态 + `load_checkpoint` 墙钟）
 - 三引擎在**同一进程**内按 `ckpt_engine_switch.py` 热切换（compcheck 与 datastates 必须相邻：datastates C++ core 是进程级单例）
+- 单引擎阶段 ~5 分钟，全程 ~20 分钟
 - 结果：`<checkpoint_dir>/engine_e2e_bench.csv`（engine, event, idx, s）+ 终端汇总表
+- 计时口径：save 含 fsync（数据已落盘）；load 为主动丢页缓存后的**冷读**（实测 torch：save ~7s 写 50-70GB，load ~18s ≈ 3-4GB/s 磁盘冷读带宽，两者不对称是设计使然）
 
-### 启动命令（Qwen2.5-7B, ZeRO-2, offload 60%, 8×4090）
+### 实测结果（2026-12-14，Qwen2.5-7B / z3 / offload 60% / 8×4090，快版 4 save reps + 3 load reps）
+
+| engine (flags) | save mean | save 各 rep | load mean | load 各 rep |
+|----------------|-----------|-------------|-----------|-------------|
+| torch (hot=0) | 21.22s | 7.21 / 25.05 / 25.75 / 26.87 | 17.64s | 17.85 / 17.59 / 17.47 |
+| datastates (async=0, lsb16=0) | 22.82s | 22.01 / 23.05 / 23.61 / 22.63 | 16.83s | 17.78 / 16.37 / 16.34 |
+| compcheck (async=1, lsb16=1) | 24.20s | 23.14 / 24.79 / 24.55 / 24.34 | 18.21s | 18.99 / 17.72 / 17.91 |
+
+- torch save rep1 = 7.2s 是 page cache 干净的假象；rep2-4（~25s）反映持续写带宽，三引擎 save 都在 21-24s 同量级
+- load 三者都 ~17-18s = 本机磁盘冷读带宽地板（z3 checkpoint ~70GB）
+- 三引擎差异不显著：z3+offload 的 checkpoint 体积由 fp32 master+moments（~70GB）主导；compcheck async=1 布局下 optim 文件走 plain（不压缩，设计使然），lsb16 也不缩体积，故 compcheck 无压缩收益
+- 注：三引擎完整跑时 compcheck 阶段在切换后进程消失（无报错，疑为监控命令中断的连带影响）；compcheck 以 `--engines compcheck` 单独补跑完成，数据有效
+
+### 单引擎补跑
+
+```bash
+cd /home/work/cmpckp/ddp1
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+/home/work/llama_dev/bin/deepspeed --num_gpus=8 ./train_qwen_7b_engines_e2e.py \
+  --model_name /root/.cache/huggingface/hub/models--Qwen--Qwen2.5-7B/snapshots/d149729398750b98c0af14eb82c78cfe92750796 \
+  --dataset oscar --num_samples 30000 --max_length 2048 --batch_size 1 \
+  --gradient_accumulation_steps 32 --zero_stage 3 --offload_ratio 0.6 \
+  --engines compcheck --async_flags 1 --extract_flags 1 --hot 0 \
+  --phase_steps 2 --save_reps 4 --load_reps 3 \
+  --checkpoint_dir ./results/ckpt_files/qwen7b_engine_e2e --restore_mode 0
+```
+
+### 启动命令（三引擎完整跑，torch,datastates,compcheck 单进程热切换）
 
 ```bash
 cd /home/work/cmpckp/ddp1
@@ -1222,13 +1250,16 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 /home/work/llama_dev/bin/deepspeed --num_gpus=8 ./train_qwen_7b_engines_e2e.py \
   --model_name /root/.cache/huggingface/hub/models--Qwen--Qwen2.5-7B/snapshots/d149729398750b98c0af14eb82c78cfe92750796 \
   --dataset oscar --num_samples 30000 --max_length 2048 \
-  --batch_size 1 --gradient_accumulation_steps 32 --zero_stage 2 \
+  --batch_size 1 --gradient_accumulation_steps 32 --zero_stage 3 \
   --offload_ratio 0.6 \
   --engines torch,datastates,compcheck \
   --async_flags 0,0,1 --extract_flags 0,0,1 --hot 0 \
-  --save_every 10 --phase_steps 40 --load_reps 3 \
+  --phase_steps 2 --save_reps 4 --load_reps 3 \
   --checkpoint_dir ./results/ckpt_files/qwen7b_engine_e2e --restore_mode 0
 ```
+
+> [!NOTE]
+> 60% 部分卸载（`offload_ratio` 在 0~1 之间）DeepSpeed 只支持 ZeRO-3，脚本会校验；全卸载用 `--offload_ratio 1.0`（z2/z3 均可）。
 
 ### 切换模型 / 负载
 
