@@ -1220,11 +1220,14 @@ DeepSpeed 原生（不经 llamafactory）的三引擎 checkpoint save/load 端�
 | torch (hot=0) | 21.22s | 7.21 / 25.05 / 25.75 / 26.87 | 17.64s | 17.85 / 17.59 / 17.47 |
 | datastates (async=0, lsb16=0) | 22.82s | 22.01 / 23.05 / 23.61 / 22.63 | 16.83s | 17.78 / 16.37 / 16.34 |
 | compcheck (async=1, lsb16=1) | 24.20s | 23.14 / 24.79 / 24.55 / 24.34 | 18.21s | 18.99 / 17.72 / 17.91 |
+| compcheck (async=0, lsb16=0, hot=0) | 21.31s | 19.69 / 20.46 / 22.91 / 22.16 | 15.93s | 17.11 / 15.31 / 15.38 |
 
 - torch save rep1 = 7.2s 是 page cache 干净的假象；rep2-4（~25s）反映持续写带宽，三引擎 save 都在 21-24s 同量级
 - load 三者都 ~17-18s = 本机磁盘冷读带宽地板（z3 checkpoint ~70GB）
 - 三引擎差异不显著：z3+offload 的 checkpoint 体积由 fp32 master+moments（~70GB）主导；compcheck async=1 布局下 optim 文件走 plain（不压缩，设计使然），lsb16 也不缩体积，故 compcheck 无压缩收益
 - 注：三引擎完整跑时 compcheck 阶段在切换后进程消失（无报错，疑为监控命令中断的连带影响）；compcheck 以 `--engines compcheck` 单独补跑完成，数据有效
+- **compcheck 不压缩 CPU 侧（offload）的 optimizer 状态**：`coalition_save` 对 `not data.is_cuda` 的张量走 NON-compress 分支（engine_state.py:531，原始字节直存）；只有 GPU 驻留部分走 cuSZp GPU 压缩。z3+60% offload 下：checkpoint 61GB（async=0，部分压缩）vs 71GB（torch）vs 72GB（async=1 plain 布局）
+- **无 CPU 压缩内核、无多线程核**：压缩只在 GPU（cuSZp kernel + 专用 CUDA stream，与训练默认流异步）；后台流水线单线程（core_impl.cpp:13 `num_threads=1`，host_tier 断言单线程，1 flush + 1 fetch 线程 + io_uring 异步提交）
 
 ### 单引擎补跑
 
