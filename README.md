@@ -1197,13 +1197,15 @@ DeepSpeed 原生（不经 llamafactory）的三引擎 checkpoint save/load 端�
 
 脚本：`cmpckp/ddp1/train_qwen_7b_engines_e2e.py`（仿 `train_qwen_7b_switch.py`，但只记端到端时间，不做分阶段计时）。
 
-### 引擎配置矩阵
+### 引擎配置矩阵（标准对比配置，后续所有模型测试沿用）
 
 | 引擎 | hot | async_load | extract (lsb16) |
 |------|-----|-----------|-----------------|
 | torch | 0 | —（引擎无此能力） | — |
 | datastates | 0 | 0 | 0 |
-| compcheck | 0 | 1 | 1 |
+| compcheck | 0 | 0 | 0 |
+
+> 注：compcheck 采用 **async=0, lsb16=0, hot=0** 为对比基准（compcheck async=1/lsb16=1 的变体数据保留在下方结果表中作参考）。
 
 ### 测试方法（快版）
 
@@ -1213,18 +1215,21 @@ DeepSpeed 原生（不经 llamafactory）的三引擎 checkpoint save/load 端�
 - 结果：`<checkpoint_dir>/engine_e2e_bench.csv`（engine, event, idx, s）+ 终端汇总表
 - 计时口径：save 含 fsync（数据已落盘）；load 为主动丢页缓存后的**冷读**（实测 torch：save ~7s 写 50-70GB，load ~18s ≈ 3-4GB/s 磁盘冷读带宽，两者不对称是设计使然）
 
-### 实测结果（2026-12-14，Qwen2.5-7B / z3 / offload 60% / 8×4090，快版 4 save reps + 3 load reps）
+### 实测结果（标准配置：z3 / offload 60% / 8×4090，快版 4 save reps + 3 load reps，CUDA_LAUNCH_BLOCKING=1 + TORCH_USE_CUDA_DSA=1）
 
-| engine (flags) | save mean | save 各 rep | load mean | load 各 rep |
-|----------------|-----------|-------------|-----------|-------------|
-| torch (hot=0) | 21.22s | 7.21 / 25.05 / 25.75 / 26.87 | 17.64s | 17.85 / 17.59 / 17.47 |
-| datastates (async=0, lsb16=0) | 22.82s | 22.01 / 23.05 / 23.61 / 22.63 | 16.83s | 17.78 / 16.37 / 16.34 |
-| compcheck (async=1, lsb16=1) | 24.20s | 23.14 / 24.79 / 24.55 / 24.34 | 18.21s | 18.99 / 17.72 / 17.91 |
-| compcheck (async=0, lsb16=0, hot=0) | 21.31s | 19.69 / 20.46 / 22.91 / 22.16 | 15.93s | 17.11 / 15.31 / 15.38 |
+| 模型 | torch save / load | datastates save / load | compcheck(async=0) save / load | ckpt 体积 torch/datastates/compcheck |
+|------|-------------------|------------------------|--------------------------------|--------------------------------------|
+| Qwen2.5-7B | 21.22s / 17.64s | 22.82s / 16.83s | 21.31s / 15.93s | 71G / ~70G / 61G |
+| Llama-3-8B | 20.65s / 17.60s | 22.07s / 17.06s | **10.26s / 8.93s** | 70G / 70G / **26.9G** |
+| DeepSeek-R1-7B | 9.62s / 8.29s | 22.16s / 16.92s | **4.20s / 4.05s** | 29G / 67G / **11G** |
+| GPT-2 | 0.39s / 0.50s | 0.39s / 0.43s | 0.27s / 0.46s | 1.4G / 1.4G / 0.55G |
 
-- torch save rep1 = 7.2s 是 page cache 干净的假象；rep2-4（~25s）反映持续写带宽，三引擎 save 都在 21-24s 同量级
-- load 三者都 ~17-18s = 本机磁盘冷读带宽地板（z3 checkpoint ~70GB）
-- 三引擎差异不显著：z3+offload 的 checkpoint 体积由 fp32 master+moments（~70GB）主导；compcheck async=1 布局下 optim 文件走 plain（不压缩，设计使然），lsb16 也不缩体积，故 compcheck 无压缩收益
+- **compcheck 压缩在 llama3/deepseek 上真实生效**（2.6× 体积、save/load 快 2×+）；qwen 那次只压到 1.16×，差异原因待查
+- **疑点（待验证）**：deepseek torch 的 checkpoint 仅 29GB（≈ 一个 fp32 数组大小），疑似缺失 Adam moments（datastates 的 67GB 才含全量 3 数组）；其 torch save/load 数字因内容不同而不可与另两引擎直接对比
+- 环境要求：llama3 需要 `CUDA_LAUNCH_BLOCKING=1 + TORCH_USE_CUDA_DSA=1` 才能避开偶发 device-side assert（qwen/gpt2 未观察到此问题）
+- 队列自动化：`run_model_queue.sh` / `run_queue5.sh`（GPU 空闲轮询 + 串行任务 + `--master_port` 随机化避免 EADDRINUSE）
+
+> Qwen2.5-7B 的逐 rep 明细（参考）：torch 21.22s（7.21/25.05/25.75/26.87，rep1 为 page-cache 干净的假象）、datastates 22.82s（22.01/23.05/23.61/22.63）、compcheck async=0 21.31s（19.69/20.46/22.91/22.16）；compcheck async=1/lsb16=1 变体 24.20s/18.21s（72G，optim 文件 plain 不压缩，设计使然）
 - 注：三引擎完整跑时 compcheck 阶段在切换后进程消失（无报错，疑为监控命令中断的连带影响）；compcheck 以 `--engines compcheck` 单独补跑完成，数据有效
 - **compcheck 不压缩 CPU 侧（offload）的 optimizer 状态**：`coalition_save` 对 `not data.is_cuda` 的张量走 NON-compress 分支（engine_state.py:531，原始字节直存）；只有 GPU 驻留部分走 cuSZp GPU 压缩。z3+60% offload 下：checkpoint 61GB（async=0，部分压缩）vs 71GB（torch）vs 72GB（async=1 plain 布局）
 - **无 CPU 压缩内核、无多线程核**：压缩只在 GPU（cuSZp kernel + 专用 CUDA stream，与训练默认流异步）；后台流水线单线程（core_impl.cpp:13 `num_threads=1`，host_tier 断言单线程，1 flush + 1 fetch 线程 + io_uring 异步提交）
