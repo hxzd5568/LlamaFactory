@@ -1219,12 +1219,12 @@ DeepSpeed 原生（不经 llamafactory）的三引擎 checkpoint save/load 端�
 
 | 模型 | torch save / load | datastates save / load | compcheck(async=0) save / load | ckpt 体积 torch/datastates/compcheck |
 |------|-------------------|------------------------|--------------------------------|--------------------------------------|
-| Qwen2.5-7B | 21.22s / 17.64s | 22.82s / 16.83s | 21.31s / 15.93s | 71G / ~70G / 61G |
+| Qwen2.5-7B | 21.22s / 17.64s | 22.82s / 16.83s | **10.93s / 8.74s** | 71G / ~70G / **26G** |
 | Llama-3-8B | 20.65s / 17.60s | 22.07s / 17.06s | **10.26s / 8.93s** | 70G / 70G / **26.9G** |
 | DeepSeek-R1-7B | 9.62s / 8.29s | 22.16s / 16.92s | **4.20s / 4.05s** | 29G / 67G / **11G** |
 | GPT-2 | 0.39s / 0.50s | 0.39s / 0.43s | 0.27s / 0.46s | 1.4G / 1.4G / 0.55G |
 
-- **compcheck 压缩在 llama3/deepseek 上真实生效**（2.6× 体积、save/load 快 2×+）；qwen 那次只压到 1.16×，差异原因待查
+- **compcheck 压缩在全部三个 7-8B 模型上真实生效**（体积 ~2.3-2.6×、save/load 快 2×+）；qwen 早前只压到 1.16× 的原因是 **offload 的 CPU 侧 optimizer 状态不压缩**（`not data.is_cuda` 走 NON-compress 分支）——已由 cmpckp 提交 `b70cf05` 补齐 **CPU VBE 压缩内核**（CPU tensors: device==cpu, fp32, numel>38400 走 cauSZp CPU kernels），重建 .so 后 qwen compcheck 从 61GB/21.31s/15.93s → **26GB/10.93s/8.74s**
 - **疑点（待验证）**：deepseek torch 的 checkpoint 仅 29GB（≈ 一个 fp32 数组大小），疑似缺失 Adam moments（datastates 的 67GB 才含全量 3 数组）；其 torch save/load 数字因内容不同而不可与另两引擎直接对比
 - 环境要求：llama3 需要 `CUDA_LAUNCH_BLOCKING=1 + TORCH_USE_CUDA_DSA=1` 才能避开偶发 device-side assert（qwen/gpt2 未观察到此问题）
 - 队列自动化：`run_model_queue.sh` / `run_queue5.sh`（GPU 空闲轮询 + 串行任务 + `--master_port` 随机化避免 EADDRINUSE）
