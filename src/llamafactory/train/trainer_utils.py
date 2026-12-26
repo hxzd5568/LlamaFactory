@@ -70,7 +70,11 @@ def _get_decoupled_ckpt_engine(trainer: "Trainer"):
         return None
 
     ckpt_engine = getattr(model_wrapped, "checkpoint_engine", None)
-    if ckpt_engine is None or not ckpt_engine.is_decoupled():
+    if ckpt_engine is None:
+        return None
+
+    is_decoupled = getattr(ckpt_engine, "is_decoupled", None)
+    if is_decoupled is None or not is_decoupled():
         return None
 
     return ckpt_engine
