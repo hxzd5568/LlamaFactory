@@ -81,8 +81,14 @@ def get_custom_gradient_checkpointing_func(gradient_checkpointing_func: Callable
     Only applies gradient checkpointing to trainable layers.
     """
 
-    @wraps(gradient_checkpointing_func, assigned=WRAPPER_ASSIGNMENTS + ("__self__",))
+    @wraps(gradient_checkpointing_func)
     def custom_gradient_checkpointing_func(func: Callable, *args: Union["torch.Tensor", Any], **kwargs):
+        # transformers >= 4.51 passes `functools.partial(module.__call__, **kwargs)` as `func`,
+        # while older versions pass the bound method `module.__call__` directly.
+        # Unwrap any `partial` wrappers so we can reach the underlying module for the
+        # "only checkpoint trainable layers" check.
+        while isinstance(func, partial):
+            func = func.func
         module: "torch.nn.Module" = func.__self__
 
         has_grad = False

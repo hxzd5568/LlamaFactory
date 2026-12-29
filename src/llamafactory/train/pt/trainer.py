@@ -65,6 +65,17 @@ class CustomTrainer(Trainer):
             self.add_callback(BAdamCallback)
 
     @override
+    def compare_trainer_and_checkpoint_args(self, training_args, trainer_state):
+        super().compare_trainer_and_checkpoint_args(training_args, trainer_state)
+        # transformers >= 4.51 stores save_steps/logging_steps/eval_steps in TrainerState, and the
+        # save/log/eval conditions (trainer_callback.py) read `state.*_steps` instead of `args.*_steps`.
+        # On resume, `_inner_training_loop` loads `self.state` from the checkpoint's trainer_state.json
+        # (which restores the OLD *_steps) and then calls this method; re-derive them from the current
+        # CLI config so a checkpoint saved with save_steps=2 does not keep saving every 2 steps when
+        # the new config says save_steps=10.
+        trainer_state.compute_steps(training_args, training_args.max_steps)
+
+    @override
     def create_optimizer(self) -> "torch.optim.Optimizer":
         if self.optimizer is None:
             self.optimizer = create_custom_optimizer(self.model, self.args, self.finetuning_args)
